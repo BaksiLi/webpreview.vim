@@ -3,12 +3,69 @@ import texmath from 'markdown-it-texmath';
 import footnote from 'markdown-it-footnote';
 import tasks from 'markdown-it-task-lists';
 import katex from 'katex';
+import { reviewComment, reviewLabel, reviewProperties } from './review.mjs';
+import { isCjk } from './cjk.mjs';
 import extend from 'webpreview:extensions';
 
 const md = new MarkdownIt({ html: false, linkify: true });
 md.use(texmath, { engine: katex, delimiters: ['dollars', 'brackets'], katexOptions: { trust: false, throwOnError: false } });
 md.use(footnote).use(tasks);
 extend(md);
+
+// Review comments are source syntax: an inline rule lifts <!-- TODO... --> and
+// <!-- FIXME... --> out of plain text while code spans and fences stay literal.
+// Other author HTML keeps markdown-it's html:false behavior and stays escaped.
+md.inline.ruler.push('review_comment', (state, silent) => {
+  if (!state.src.startsWith('<!--', state.pos)) return false;
+  const end = state.src.indexOf('-->', state.pos + 4);
+  if (end < 0) return false;
+  const source = state.src.slice(state.pos, end + 3);
+  if (!reviewComment(source)) return false;
+  if (!silent) {
+    const token = state.push('review_comment', '', 0);
+    token.content = source;
+    token.markup = source;
+    // Locate the comment inside this block's source lines.
+    token.meta = { offset: state.pos };
+  }
+  state.pos = end + 3;
+  return true;
+});
+md.core.ruler.push('cjk_breaks', state => {
+  for (const token of state.tokens) {
+    const children = token.children || [];
+    children.forEach((child, i) => {
+      if (child.type !== 'softbreak') return;
+      const before = children[i - 1], after = children[i + 1];
+      if (before?.type === 'text' && after?.type === 'text'
+        && isCjk([...before.content].at(-1)) && isCjk([...after.content][0])) {
+        child.type = 'text';
+        child.content = '';
+      }
+    });
+  }
+});
+md.core.ruler.push('review_comment_lines', state => {
+  for (const token of state.tokens) {
+    if (!token.map || !token.children) continue;
+    for (const child of token.children) {
+      if (child.type !== 'review_comment') continue;
+      const start = token.map[0]
+        + token.content.slice(0, child.meta.offset).split('\n').length - 1;
+      const lines = child.content.split('\n').length;
+      child.map = [start, start + lines - 1];
+    }
+  }
+});
+md.renderer.rules.review_comment = (tokens, i) => {
+  const token = tokens[i], comment = reviewComment(token.content);
+  if (!comment || !token.map) return md.utils.escapeHtml(token.content);
+  const properties = reviewProperties(comment, token.content,
+    token.map[0] + 1, token.map[1] + 1);
+  const attributes = Object.entries(properties).map(([name, value]) =>
+    ` ${name === 'className' ? 'class' : name.toLowerCase()}="${md.utils.escapeHtml(Array.isArray(value) ? value.join(' ') : String(value))}"`).join('');
+  return `<span${attributes}><strong>${md.utils.escapeHtml(reviewLabel(comment))}</strong> ${md.utils.escapeHtml(comment.text)}</span>`;
+};
 // Keep the parser's source ranges on rendered blocks, including custom math/code.
 const render = md.renderer.render.bind(md.renderer);
 md.renderer.render = (tokens, options, env) => {

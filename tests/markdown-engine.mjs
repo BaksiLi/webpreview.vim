@@ -18,6 +18,9 @@ try {
   assert.match(render(annotation), /data-source="\[（半）形式的產物\]/);
   assert.match(render(annotation), /<rt>\(semi-\)formal artefact<\/rt>/);
   assert.match(render('[漢字]^^(over)^_(under)'), /ia-ruby-double/);
+  // One sentence per source line: CJK lines join without a gap; Latin keeps its space.
+  assert.match(render('可達關係是傳遞的。\n因此三個世界構成反例。'), /傳遞的。因此/);
+  assert.match(render('第一句。\nThen English.\nNext line.'), /第一句。\sThen English.\sNext line./);
   assert.match(readFileSync(join(work, 'vendor.css'), 'utf8'), /ruby-position/);
   for (const protectedText of ['`[word]^^(note)`', '```\n[word]^^(note)\n```',
     '$[word]^^(note)$', '$$\n[word]^^(note)\n$$', '\\([word]^^(note)\\)', '\\[word]^^(note)']) {
@@ -32,6 +35,14 @@ try {
   assert.match(unsafe, /&(?:lt;|#x3C;)script/);
   assert.match(render('- [x] [字]^^(zi)'), /class="task-list-item"/);
   assert.match(render('A paragraph.\n\n' + annotation), /data-line="3" data-end-line="3"/);
+  const review = render('Before <!-- TODO(agent): check the citation --> after.\n\n<!-- FIXME: redraw this figure -->');
+  assert.equal((review.match(/class="review-comment"/g) || []).length, 2);
+  assert.match(review, /data-line="1"[^>]*data-end-line="1"/);
+  assert.match(review, /data-line="3"[^>]*data-end-line="3"/);
+  assert.match(review, /TODO · agent/);
+  assert.match(review, /data-source="[^"]*TODO\(agent\): check the citation[^"]*"/);
+  assert.doesNotMatch(render('`<!-- TODO: code -->`'), /review-comment/);
+  assert.doesNotMatch(render('<!-- TODO: -->'), /review-comment/);
   if (engine === 'remark') {
     const source = '😀 &amp; 前文 [漢字]^^(かんじ) 後文。';
     const ast = parseMarkdown(source);

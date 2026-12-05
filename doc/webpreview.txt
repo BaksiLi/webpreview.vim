@@ -36,6 +36,12 @@ Locate in source chooses a point or paragraph. Select browser text to offer
 Select in source. Vim enters Visual only for a unique literal match in the
 located source paragraph. Otherwise it locates a nearby point and explains.
 Jumps unfold the target, preserve dirty buffers, and wait for Normal mode.
+In the PDF, Cmd-click or Ctrl-click locates without arming the button first.
+The toolbar shows the document name and its status: Up to date, New PDF,
+Loading, Build unavailable or Offline. The status button is the one control
+for freshness: when a newer build is waiting it reads New PDF and loads it
+on click; otherwise it opens an explanation. While reading Original, Changes
+carries a dot while its comparison is building or stale.
 
 Markdown updates from the live buffer. Reading position is preserved; browser
 selection pauses refresh. Relative note links open in Vim and reuse the session.
@@ -54,6 +60,24 @@ scroll synchronization.
 Both readers follow the system colour scheme. More options offers System,
 Light and Dark; the preference is shared by readers on the same browser host.
 PDF pages retain their printed colours, including figures.
+
+Markdown's More options also offers Print or save PDF, which prints the
+rendered page without the toolbar. TeX downloads the PDF that was built.
+Both readers update as soon as the editor sends a draft or a new PDF appears.
+
+REVIEW                                                   *webpreview-review*
+
+Both readers surface `TODO` and `FIXME` as review comments rather than body
+text. Markdown uses `<!-- TODO: ... -->` and `<!-- FIXME: ... -->`; TeX uses
+`% TODO: ...` and `% FIXME: ...` in saved sources. `TODO(owner): ...` names an
+owner. A Review button appears only when comments exist; activating it reveals
+the comments inline, and choosing one returns its exact source comment to Vim.
+Comments are excluded from ordinary reading and print output.
+
+When the editor supplies a live-build control, PDF More options shows
+"Build on save". The checkbox shows the state the host reports after applying
+the request, so a refused or different outcome is what you see; requests travel
+through the same Vim-owned session.
 
 SESSIONS                                                 *webpreview-sessions*
 
@@ -126,8 +150,16 @@ webpreview#select(text, line [, end_line])
 webpreview#tex#open(pdf, main [, options])
     Opens/reuses the PDF reader. options may contain forward (a position event),
     diff (a comparison event), and reuse (request page-presence-based opening).
+    options.build may be a dictionary {continuous, control}: the browser then
+    shows Build on save, and each request calls control, a Funcref that applies
+    the requested live-build state and returns the actual one. Passing v:false
+    withdraws the control.
     Existing readers accept show=0 to update without raising the browser.
     The host retains saving, conflict checks and build policy.
+
+webpreview#tex#build_state(enabled)
+    Reports the host's actual live-build state to the open PDF reader, so the
+    browser checkbox follows changes made outside it.
 
 webpreview#tex#follow(pdf, main, position)
     Follows only a reader already open for this project; never starts one.

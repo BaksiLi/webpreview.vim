@@ -18,8 +18,11 @@ import time
 import weakref
 from .session import ASSETS, Session, emit, serve_session
 from .sourcemap import SourceMap
+from . import review
 
 MAX_PDF = 128 * 1024 * 1024
+# How long /build waits for the owning editor to report the state it applied.
+HOST_REPLY = 3.0
 
 # One authenticated SSH connection carries complete PDF revisions. Length
 # framing handles binary data, and checks before/after reading reject a file
@@ -27,22 +30,28 @@ MAX_PDF = 128 * 1024 * 1024
 REMOTE_READER = r'''
 import hashlib, json, os, sys, threading
 path = sys.argv[1]
-previous = None
+previous = reported = None
 stopped = threading.Event()
 def watch_stdin():
     sys.stdin.buffer.read()
     stopped.set()
 threading.Thread(target=watch_stdin, daemon=True).start()
+seen = None
 while not stopped.is_set():
+    stamp = None
     try:
         before = os.stat(path)
+        stamp = (before.st_mtime_ns, before.st_size, before.st_ino)
+        if stamp == seen:
+            stopped.wait(0.1)
+            continue
         if before.st_size > 128 * 1024 * 1024:
             raise ValueError('PDF exceeds 128 MiB')
         with open(path, 'rb') as source:
             data = source.read(128 * 1024 * 1024 + 1)
         after = os.stat(path)
-        if (before.st_mtime_ns, before.st_size, before.st_ino) != (after.st_mtime_ns, after.st_size, after.st_ino):
-            stopped.wait(1)
+        if stamp != (after.st_mtime_ns, after.st_size, after.st_ino):
+            stopped.wait(0.1)
             continue
         if not data.startswith(b'%PDF-') or b'%%EOF' not in data[-1024:]:
             raise ValueError('Waiting for a complete PDF')
@@ -53,10 +62,15 @@ while not stopped.is_set():
             sys.stdout.buffer.write(data)
             sys.stdout.buffer.flush()
             previous = digest
+        seen, reported = stamp, None
     except (OSError, ValueError) as error:
-        sys.stdout.buffer.write(json.dumps({'error': str(error)}).encode() + b'\n')
-        sys.stdout.buffer.flush()
-    stopped.wait(2)
+        # An unchanged incomplete file is not reread; a missing file is retried.
+        seen = stamp
+        if str(error) != reported:
+            reported = str(error)
+            sys.stdout.buffer.write(json.dumps({'error': reported}).encode() + b'\n')
+            sys.stdout.buffer.flush()
+    stopped.wait(0.1)
 '''
 
 
@@ -99,8 +113,9 @@ def read_revision(stream):
 class Document(Session):
     page = 'pdf'
 
-    def __init__(self):
+    def __init__(self, name=''):
         super().__init__()
+        self.name = name
         self.data = b''
         self.digest = ''
         self.error = 'Waiting for the first complete PDF…'
@@ -114,10 +129,17 @@ class Document(Session):
         self.diff_data = b''
         self.diff_log = b''
         self.diff_sync = None
+        self.review = []
+        self.review_stamp = None
+        self.build = None
+        self.build_seq = 0
 
     def state(self, known_revision=None):
-        return {'sha256': self.digest, 'error': self.error, 'sync': self.sync is not None,
-                'position': self.position, 'diff': {**self.diff_state, 'sync': self.diff_sync is not None}}
+        return {'name': self.name, 'sha256': self.digest, 'error': self.error, 'sync': self.sync is not None,
+                'review': [{'id': number, **{key: value for key, value in item.items() if key != 'file'},
+                            'name': Path(item['file']).name} for number, item in enumerate(self.review)],
+                'position': self.position, 'build': self.build,
+                'diff': {**self.diff_state, 'sync': self.diff_sync is not None}}
 
     def resource(self, route):
         if route in ('pdf', 'download') and self.data:
@@ -129,6 +151,14 @@ class Document(Session):
         raise FileNotFoundError(route)
 
     def inverse(self, request):
+        if 'review' in request:
+            with self.lock:
+                index = int(request['review'])
+                if not 0 <= index < len(self.review):
+                    raise ValueError('This source comment is no longer available.')
+                item = self.review[index]
+            emit({'event': 'source', **item})
+            return
         with self.lock:
             changes = request.get('version') == 'changes'
             sync = self.diff_sync if changes else self.sync
@@ -160,12 +190,47 @@ class Document(Session):
             self.data, self.digest, self.error = data, digest, ''
             self.ready.set()
 
+    def update_review(self, files, stamps):
+        if stamps == self.review_stamp:
+            return
+        comments = review.tex(files)
+        with self.lock:
+            self.review, self.review_stamp = comments, stamps
+
     def fail(self, error):
         with self.lock:
             message = str(error)
             if message != self.error:
                 print(message, file=sys.stderr, flush=True)
             self.error = message
+
+    def set_build(self, request):
+        enabled = request.get('continuous')
+        if enabled is not None and not isinstance(enabled, bool):
+            raise ValueError('Invalid build state')
+        with self.lock:
+            self.build = None if enabled is None else {'continuous': enabled}
+            self.build_seq += 1
+
+    def control(self, request):
+        """Forward a checkbox change; answer with the state the editor reports."""
+        enabled = request.get('continuous')
+        if not isinstance(enabled, bool):
+            raise ValueError('Invalid build request')
+        with self.lock:
+            if self.build is None:
+                raise ValueError('Build on save is not available from this editor.')
+            seen = self.build_seq
+            emit({'event': 'build', 'continuous': enabled})
+            # The editor applies the request in its channel callback and pushes the
+            # resulting state; answering with that keeps the checkbox truthful.
+            deadline = time.monotonic() + HOST_REPLY
+            while self.build_seq == seen:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.lock.wait(remaining)
+            return self.build
 
 
 class SyncTeX:
@@ -244,7 +309,6 @@ class SyncTeX:
                 raise ValueError('PDF changed; refresh before locating')
         emit({'event': 'source', **position})
 
-
 class RevisionSync(SyncTeX):
     """Keep a completed comparison and its source map together while it is read."""
     def __init__(self, document, pdf, generated, files, temporary):
@@ -308,6 +372,7 @@ class Revision:
                 path = self.source.parent / path
             files = sorted({self.source, *(Path(name).resolve() for name in options['files'])})
             stamps = tuple((str(file), file.stat().st_mtime_ns, file.stat().st_size) for file in files)
+            self.document.update_review(files, stamps)
             base_stamp = (path.stat().st_mtime_ns, path.stat().st_size) if base and path.is_file() else None
             pdf_stamp = self.pdf.stat().st_mtime_ns
             key = (base, revision, request, stamps, base_stamp, options['engine'], pdf_stamp)
@@ -462,6 +527,8 @@ def editor_channel(document, stopped):
                     document.open_if_unused()
                 elif request.get('event') == 'diff':
                     document.revision.configure(request)
+                elif request.get('event') == 'build':
+                    document.set_build(request)
                 else:
                     document.sync.forward(request)
             except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
@@ -526,7 +593,7 @@ def main():
         command = reader_command(args.pdf, args.host)
     except ValueError as error:
         parser.error(str(error))
-    document = Document()
+    document = Document(Path(args.pdf).name)
     stopped = threading.Event()
     if args.editor:
         document.sync = SyncTeX(document, args.pdf, args.editor)

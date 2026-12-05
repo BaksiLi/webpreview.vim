@@ -22,6 +22,7 @@ case ${1:-} in
 esac
 
 "$vim_bin" -Nu NONE -i NONE -n -es -S tests/vim.vim
+"$vim_bin" -Nu NONE -i NONE -n -es -S tests/tex.vim
 "$python_bin" -m unittest discover -s tests
 node tests/markdown-engine.mjs
 

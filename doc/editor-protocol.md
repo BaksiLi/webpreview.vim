@@ -36,6 +36,7 @@ Host → reader:
 {"event":"open"}
 {"file":"/path/main.tex","line":42,"column":1,"follow":false}
 {"event":"diff","base":"HEAD","files":["/path/main.tex"],"engine":"-pdf"}
+{"event":"build","continuous":true}
 ```
 
 `open` requests a browser only when no page has reported presence in 90 seconds.
@@ -45,6 +46,12 @@ the chosen comparison, then the main source's `.review-base` sidecar or
 `.base.tex` snapshot, then HEAD. The adjacent source conventions also enable
 automatic comparison without selecting Changes. See [baseline conventions](changes.md).
 
+`build` publishes the host's live-build capability: the browser shows a
+Build-on-save checkbox reflecting `continuous`. The host may send it again
+whenever its actual watcher state changes; omitting `continuous` withdraws the
+control. A browser request arrives as a reader→host `build` event, and the host
+answers by pushing its resulting state on the same pipe.
+
 Reader → host:
 
 ```json
@@ -52,6 +59,8 @@ Reader → host:
 {"event":"open"}
 {"event":"source","file":"/path/main.tex","line":42,"column":1}
 {"event":"source","file":"/path/main.tex","line":42,"column":1,"text":"Selected text","end_line":43}
+{"event":"source","file":"/path/main.tex","line":6,"column":11,"kind":"TODO","owner":"agent","text":"verify the bound"}
+{"event":"build","continuous":true}
 {"event":"error","message":"Explanation"}
 ```
 
@@ -63,13 +72,29 @@ editor's responsibility. Dirty buffers must remain intact.
 The token-scoped HTTP API serves `state`, `pdf`, `diff`, `download`,
 `diff-download`, `diff-log`, and bundled assets. `POST inverse` accepts
 `page`, `x`, `y`, `revision`, and `version` (`original` or `changes`), plus optional
-`text` and `end` coordinates. Coordinates use PDF points from the page's top.
+`text` and `end` coordinates, or `{review: N}` to return a `TODO`/`FIXME`
+source comment. `POST /build` accepts `{continuous: bool}`, emits the build
+event to the host and answers with the JSON state the host reported, waiting up
+to three seconds for it; it is available only while the host published a build
+control. Coordinates use PDF points from the page's top.
 Source files and build trees are never served. Changes navigation is enabled
 only while its source revision matches Original. `diff.status` is `idle`,
 `building`, `ready`, `needs-build` or `error`; hosts supply their own build command.
 Lines without an exact mapping locate a nearby unambiguous anchor with
 `approximate`; if none exists, navigation is rejected. Historical or generated
 source files are never navigation targets.
+
+`state.review` lists `TODO`/`FIXME` comments found in saved `.tex`/`.ltx`
+inputs: `id`, `name` (basename only), `line`, `column`, `kind`, `owner` and
+`text`. Comments are review metadata, not rendered content; they are excluded
+from comparison output and print. `state.build` is `{continuous: bool}` while a
+host control exists, otherwise `null`. `state.name` is the document's basename.
+
+`GET state?wait=TAG` long-polls for up to 20 seconds and returns as soon as the
+state differs from the `X-State` tag the page already shows. When the editor
+closes the pipe, waiting pages receive `ended: true` before the server stops;
+pages then stop retrying and keep the last document readable. A 403 or 404 on
+`state` means the same thing: the port no longer serves this session.
 
 ## Live Markdown
 
@@ -102,6 +127,7 @@ this session. Build it with `web/build-assets.mjs --extensions entry.mjs --outpu
 custom.zip`; Vim passes `g:webpreview_markdown_assets` through this option. It
 changes the parser bundle/styles, not the editor protocol or session ownership.
 The default archive uses remark/MDAST with Inline Annotation.
+Both engines join a source line break between two CJK characters without a space.
 `--engine markdown-it` selects the alternative at build time; each archive
 contains one engine, with the same reader protocol. Inline `data-source` wrappers
 carry escaped original syntax for complete-fragment selections; the resulting

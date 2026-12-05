@@ -89,9 +89,18 @@ class MarkdownTests(unittest.TestCase):
                 if path.endswith('vendor.mjs'):
                     self.assertEqual(response.headers['Content-Type'], 'text/javascript')
             connection.request('GET', '/test-only/state?revision=1')
-            state = json.loads(connection.getresponse().read())
+            response = connection.getresponse()
+            state, known = json.loads(response.read()), response.headers['X-State']
             self.assertNotIn('text', state)
             self.assertNotIn(str(self.root), json.dumps(state), 'state metadata exposes no local path')
+            # A page waiting on the state it shows hears about the next draft at once.
+            threading.Timer(0.2, self.document.update, [{'event': 'source',
+                'file': str(self.source), 'text': 'Typed while waiting.'}]).start()
+            started = time.monotonic()
+            connection.request('GET', '/test-only/state?revision=1&wait=' + known)
+            state = json.loads(connection.getresponse().read())
+            self.assertEqual(state['text'], 'Typed while waiting.')
+            self.assertLess(time.monotonic() - started, 2)
         finally:
             connection.close()
             server.shutdown()

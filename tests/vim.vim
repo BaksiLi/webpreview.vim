@@ -71,6 +71,34 @@ normal! y
 call assert_equal('[漢字]^^(かんじ)', getreg('"'), 'annotation source survives Unicode before its byte columns')
 call assert_true(&modified, 'source selection preserves the unsaved draft')
 
+" A preview position waits for Normal mode (this Ex-mode Vim reads as 'cv'), so
+" exercise the jump in an ordinary Vim. It lands in the located buffer, may chain
+" a host action, and never writes the draft.
+let s:navigation = tempname()
+call writefile([
+      \ 'set nocompatible',
+      \ printf('execute "set runtimepath^=%s"', fnameescape(s:package)),
+      \ 'runtime plugin/webpreview.vim',
+      \ 'function! TestAfterLocate() abort',
+      \ '  let g:after = line(".")',
+      \ 'endfunction',
+      \ 'function! TestHostPolicy() abort',
+      \ '  let g:opened = "tex host policy"',
+      \ 'endfunction',
+      \ 'let g:webpreview_open = {"tex": "TestHostPolicy"}',
+      \ 'call setline(1, ["Draft", "Second line"])',
+      \ 'setlocal filetype=tex',
+      \ 'call cursor(2, 1)',
+      \ 'call webpreview#defer({"event": "source", "file": "", "line": 1, "column": 1}, "TestAfterLocate")',
+      \ 'let result = string(line(".")) . " " . string(g:after)',
+      \ 'call webpreview#defer({"event": "file", "file": "", "line": 2}, "webpreview#open")',
+      \ 'call writefile([result . " " . g:opened . " " . string(line(".")) . " " . &modified], "' . s:navigation . '")',
+      \ 'qall!'], s:navigation . '.vim')
+call system(shellescape(v:progpath) . ' -Nu NONE -i NONE -n --not-a-term -S ' . shellescape(s:navigation . '.vim'))
+call assert_equal('1 1 tex host policy 2 1', readfile(s:navigation)[0],
+      \ 'navigation jumps, chains its host action and keeps the draft')
+call delete(s:navigation . '.vim') | call delete(s:navigation)
+
 let s:help = tempname()
 call mkdir(s:help.'/doc', 'p')
 call writefile(readfile(s:package.'/doc/webpreview.txt'), s:help.'/doc/webpreview.txt')

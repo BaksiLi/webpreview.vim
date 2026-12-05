@@ -1,8 +1,9 @@
 import { renderMarkdown } from './markdown/vendor.mjs';
 const $ = selector => document.querySelector(selector);
 const body = $('#document'), source = $('#source'), notice = $('#notice');
-let revision = 0, filename = '', armed = false, live = false, cursor = 1, polling = false, paused = false, timer;
+let revision = 0, filename = '', draft = '', armed = false, connection = 'connecting', cursor = 1, polling = false, paused = false, timer;
 let pending = false;
+let reviewing = false;
 const client = Math.random().toString(36).slice(2);
 function element(node) { return node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement; }
 function block(node) { return element(node)?.closest('[data-line]'); }
@@ -27,34 +28,40 @@ function selected() {
   if (!first || !last || !body.contains(first) || !body.contains(last)) return null;
   return { line: Number(first.dataset.line), end_line: Number(last.dataset.endLine), text: sourceText(range) };
 }
-function controls() {
+// The toolbar is a projection of the draft, session and locate state.
+function render() {
   $('#source .label').textContent = selected()?.text ? 'Select in source' : armed ? 'Cancel locate' : 'Locate in source';
-  source.disabled = !live || !revision;
-  source.title = !live ? 'Source navigation resumes when the preview reconnects'
+  source.disabled = !online() || !revision;
+  source.title = !online() ? 'Source navigation resumes when the preview reconnects'
     : !revision ? 'Waiting for a draft from the editor'
     : 'Select text to select it in the editor, or locate a passage in the draft';
-  const state = !live ? 'Offline · retrying' : pending ? 'Update pending · clear selection to load' : 'Live draft';
+  const state = connection === 'ended' ? 'Session ended · reopen from Vim' : connection === 'connecting' ? 'Connecting…'
+    : connection === 'offline' ? 'Offline · retrying' : pending ? 'Update pending · clear selection to load' : 'Live draft';
   if ($('#state').textContent !== state) $('#state').textContent = state;
 }
 function arm(value) {
   armed = value;
   source.setAttribute('aria-pressed', String(value));
   body.classList.toggle('locating', value);
-  controls();
+  render();
 }
-function session(value) {
-  live = value;
-  const message = live ? 'Connected to Vim · live draft' : 'Disconnected · keeping the last draft, retrying';
-  $('#session').dataset.state = value ? 'connected' : 'disconnected';
+// connecting → online ↔ offline → ended. Only a new preview from Vim leaves ended.
+const SESSION = {
+  online: ['connected', 'Connected to Vim · live draft'],
+  offline: ['disconnected', 'Disconnected · keeping the last draft, retrying'],
+  ended: ['ended', 'The editor closed this preview · the last draft stays readable; open a new preview from Vim'],
+};
+const online = () => connection === 'online';
+function connect(next) {
+  if (connection === next || connection === 'ended') return;
+  connection = next;
+  if (!online()) arm(false);
+  const [label, message] = SESSION[next];
+  $('#session').dataset.state = label;
   $('#session').title = message;
-  $('#session').setAttribute('aria-label', `Preview session: ${value ? 'connected' : 'disconnected'}`);
-  controls();
-}
-function anchor() {
-  const top = $('header').getBoundingClientRect().bottom;
-  const nodes = [...body.querySelectorAll('[data-line]')];
-  const node = nodes.find(node => node.getBoundingClientRect().bottom > top);
-  return node && { line: Number(node.dataset.line), offset: node.getBoundingClientRect().top };
+  $('#session').setAttribute('aria-label', `Preview session: ${label}`);
+  document.title = ({ offline: 'Offline · ', ended: 'Ended · ' }[next] || '') + (filename || 'Markdown') + ' · WebPreview';
+  render();
 }
 function near(line) {
   return [...body.querySelectorAll('[data-line]')].filter(node => Number(node.dataset.line) <= line
@@ -95,10 +102,17 @@ source.onclick = () => {
 };
 body.addEventListener('click', event => {
   const node = block(event.target);
-  if (armed && live && node) {
+  if (armed && online() && node) {
     event.preventDefault(); event.stopPropagation(); arm(false);
     inverse({ line: Number(node.dataset.line) });
   } else {
+    const comment = event.target.closest('.review-comment');
+    if (comment && reviewing && online()) {
+      event.preventDefault();
+      inverse({ line: Number(comment.dataset.line), end_line: Number(comment.dataset.endLine),
+        text: comment.dataset.source });
+      return;
+    }
     const link = event.target.closest('a[data-file]');
     if (link) {
       event.preventDefault(); inverse({ path: link.dataset.file });
@@ -106,53 +120,117 @@ body.addEventListener('click', event => {
   }
 }, true);
 $('#follow').onchange = showCursor;
+function updateReview() {
+  const count = body.querySelectorAll('.review-comment').length;
+  if (!count) reviewing = false;
+  document.body.classList.toggle('reviewing', reviewing);
+  $('#review').hidden = !count;
+  $('#review').setAttribute('aria-pressed', String(reviewing));
+  $('#review-count').textContent = count || '';
+}
+$('#review').onclick = () => { reviewing = !reviewing; updateReview(); };
+$('#export-source').onclick = () => {
+  const url = URL.createObjectURL(new Blob([draft], { type: 'text/markdown;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename || 'draft.md';
+  link.click();
+  $('#export').open = false;
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+$('#print').onclick = () => { $('#export').open = false; print(); };
 $('#session').onclick = () => flash($('#session').title + '. Quitting Vim ends this session.');
-document.addEventListener('selectionchange', controls);
+document.addEventListener('selectionchange', render);
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape') {
     if ($('#options').open) {
       $('#options').open = false;
       $('#options > summary').focus();
+    } else if ($('#export').open) {
+      $('#export').open = false;
+      $('#export > summary').focus();
     } else if (armed) {
       arm(false);
       source.focus({ preventScroll: true });
       notice.textContent = '';
     } else notice.textContent = '';
+  } else if ((event.key === 'Enter' || event.key === ' ') && event.target.classList?.contains('review-comment')) {
+    event.preventDefault();
+    event.target.click();
   }
 });
-document.addEventListener('pointerdown', event => { if (!event.target.closest('#options')) $('#options').open = false; });
+document.addEventListener('pointerdown', event => {
+  if (!event.target.closest('#options')) $('#options').open = false;
+  if (!event.target.closest('#export')) $('#export').open = false;
+});
 
+const plain = node => node.outerHTML.replace(/ data-(?:(?:end-)?line="\d+"|current="")/g, '');
+// Replace only changed top-level blocks: unchanged math, images and diagrams
+// keep their DOM, so typing does not reflow the page or reset its scroll.
+function patch(html) {
+  const next = document.createElement('template');
+  next.innerHTML = html;
+  const before = [...body.children], after = [...next.content.children];
+  let start = 0, end = 0;
+  while (start < before.length && start < after.length && plain(before[start]) === plain(after[start])) start++;
+  while (end < before.length - start && end < after.length - start
+    && plain(before[before.length - 1 - end]) === plain(after[after.length - 1 - end])) end++;
+  // Text above a kept block may have moved its source lines.
+  for (let i = 1; i <= end; i++) {
+    const kept = before[before.length - i], fresh = after[after.length - i];
+    const pairs = [[kept, fresh], ...[...kept.querySelectorAll('[data-line]')].map((node, n) =>
+      [node, fresh.querySelectorAll('[data-line]')[n]])];
+    for (const [node, source] of pairs) {
+      for (const name of ['data-line', 'data-end-line']) {
+        if (source?.hasAttribute(name)) node.setAttribute(name, source.getAttribute(name));
+      }
+    }
+  }
+  const following = before[before.length - end] || null;
+  before.slice(start, before.length - end).forEach(node => node.remove());
+  for (const node of after.slice(start, after.length - end)) body.insertBefore(node, following);
+}
+
+let known = '';
 async function poll() {
   if (polling || paused) return;
   clearTimeout(timer); polling = true;
+  let delay = 0;
   try {
-    const response = await fetch(`./state?client=${client}&revision=${revision}`, { cache: 'no-store', signal: AbortSignal.timeout(5000) });
-    if (!response.ok) throw Error('Session ended');
+    // The reader answers as soon as the draft or cursor changes.
+    const response = await fetch(`./state?client=${client}&revision=${revision}&wait=${known}`,
+      { cache: 'no-store', signal: AbortSignal.timeout(25000) });
+    // Another reader now owns this port, or this one is shutting down.
+    if (response.status === 403 || response.status === 404) { connect('ended'); return; }
+    if (!response.ok) throw Error('Reader unavailable');
     const state = await response.json();
+    known = response.headers.get('X-State') || '';
+    if (state.ended) { connect('ended'); return; }
     pending = state.revision !== revision && Boolean(selected());
-    session(true);
-    if (state.revision !== revision && !selected()) {
-      const position = filename === state.name ? anchor() : null;
-      body.innerHTML = renderMarkdown(state.text);
+    connect('online');
+    if (state.revision !== revision && !selected() && 'text' in state) {
+      const same = filename === state.name;
+      draft = state.text;
+      if (same) patch(renderMarkdown(state.text));
+      else { body.innerHTML = renderMarkdown(state.text); window.scrollTo(0, 0); }
+      updateReview();
       revision = state.revision;
       pending = false;
       $('#name').textContent = state.name;
       $('#name').title = state.name;
       filename = state.name;
       document.title = state.name + ' · WebPreview';
-      if (position) {
-        const node = near(position.line);
-        if (node) window.scrollBy(0, node.getBoundingClientRect().top - position.offset);
-      } else window.scrollTo(0, 0);
-    }
+    } else if (pending) known = '';
     if (!selected() && (cursor !== state.cursor.line || state.revision === revision)) {
       cursor = state.cursor.line; showCursor();
     }
-    controls();
-  } catch { session(false); arm(false); }
+    render();
+    // Wait briefly while a selection holds back an update.
+    if (pending) delay = 400;
+  } catch { connect('offline'); delay = 1000; known = ''; }
   finally {
     polling = false;
-    if (!paused) timer = setTimeout(poll, 400);
+    if (!paused && connection !== 'ended') timer = setTimeout(poll, delay);
   }
 }
 window.addEventListener('pagehide', () => {
@@ -160,5 +238,7 @@ window.addEventListener('pagehide', () => {
   navigator.sendBeacon('./leave', JSON.stringify({ client }));
 });
 window.addEventListener('pageshow', () => { paused = false; poll(); });
+window.addEventListener('offline', () => connect('offline'));
+window.addEventListener('online', () => poll());
 document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 poll();

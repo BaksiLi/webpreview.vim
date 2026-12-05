@@ -43,38 +43,64 @@ function! s:BrowserReady(reader, channel, line) abort
   let l:event = json_decode(a:line)
   if l:event.event ==# 'ready'
     let a:reader.url = l:event.url
-    call s:ShowBrowser(a:reader)
-    call webpreview#show(a:reader.url)
-    for l:key in ['diff', 'forward']
-      if has_key(a:reader, l:key)
-        call ch_sendraw(a:channel, json_encode(remove(a:reader, l:key))."\n")
-      endif
-    endfor
+    call webpreview#present(a:reader.url, 'PDF')
+    call s:Flush()
   elseif l:event.event ==# 'source'
-    let a:reader.pending_source = l:event
-    call s:ResumeSource()
+    call webpreview#defer(l:event)
+  elseif l:event.event ==# 'build'
+    if has_key(a:reader, 'build_control')
+      call webpreview#tex#build_state(call(a:reader.build_control, [l:event.continuous]))
+    endif
   elseif l:event.event ==# 'open'
-    call s:ShowBrowser(a:reader)
-    call webpreview#show(a:reader.url)
+    call webpreview#present(a:reader.url, 'PDF')
   elseif l:event.event ==# 'error'
     call webpreview#notify('PDF POSITION', [l:event.message], 1)
   endif
 endfunction
 
-function! s:ShowBrowser(reader) abort
-  let l:host = get(g:, 'webpreview_host', '127.0.0.1')
-  let l:url = substitute(a:reader.url, '127\.0\.0\.1', l:host, '')
-  let l:lines = [
-        \ l:url,
-        \ fnamemodify(a:reader.pdf, ':~:.'),
-        \ 'Locate in source: tap a point, or select text to enter Vim Visual.',
-        \ 'Built PDF; unsaved edits are absent.',
-        \ 'Zellij detach keeps this link; quitting Vim ends it.',
-        \ ]
-  if l:host ==# '127.0.0.1' && webpreview#headless()
-    call add(l:lines, 'Forward this loopback port, or configure your private relay hostname locally.')
+" Apply the optional host build control to a reader dict.  'control' is a
+" Funcref that turns the requested state into the actual one; it is not
+" serializable, so only the resulting state crosses the channel.
+function! s:SetBuild(reader, options) abort
+  if !has_key(a:options, 'build') | return | endif
+  let l:build = a:options.build
+  if type(l:build) is v:t_dict && has_key(l:build, 'control')
+    let a:reader.build_control = l:build.control
+  else
+    unlet! a:reader.build_control
   endif
-  call webpreview#notify('PDF BROWSER', l:lines, 0)
+  " A bare event withdraws the control entirely; the reader hides the option.
+  let a:reader.build = type(l:build) is v:t_dict
+        \ ? {'event': 'build', 'continuous': get(l:build, 'continuous') ? v:true : v:false}
+        \ : {'event': 'build'}
+endfunction
+
+" Hosts report the actual live-build state whenever it changes, so a checkbox
+" in the browser shows what the editor really does.
+function! webpreview#tex#build_state(enabled) abort
+  if s:Phase() ==# '' | return | endif
+  let s:browser.build = {'event': 'build', 'continuous': a:enabled ? v:true : v:false}
+  call s:Flush()
+endfunction
+
+" Reader phases: starting (job, no URL yet) → ready → switching, while a
+" replacement waits for the old process to exit. Callbacks compare reader
+" identity, so a replaced reader never acts on its successor.
+function! s:Phase() abort
+  if !has_key(s:browser, 'job') || job_status(s:browser.job) !=# 'run' | return '' | endif
+  return has_key(s:browser, 'next') ? 'switching' : has_key(s:browser, 'url') ? 'ready' : 'starting'
+endfunction
+
+function! s:Send(message) abort
+  call ch_sendraw(job_getchannel(s:browser.job), json_encode(a:message)."\n")
+endfunction
+
+" Options queued before the reader was ready cross the pipe once it has a URL.
+function! s:Flush() abort
+  if s:Phase() !=# 'ready' | return | endif
+  for l:key in ['diff', 'forward', 'build']
+    if has_key(s:browser, l:key) | call s:Send(remove(s:browser, l:key)) | endif
+  endfor
 endfunction
 
 function! s:BrowserError(reader, channel, line) abort
@@ -101,25 +127,19 @@ endfunction
 
 function! webpreview#tex#open(pdf, main, ...) abort
   let l:options = get(a:000, 0, {})
-  let l:running = has_key(s:browser, 'job') && job_status(s:browser.job) ==# 'run'
-  if l:running && !has_key(s:browser, 'next')
-        \ && s:browser.pdf ==# a:pdf && s:browser.main ==# a:main
+  if s:Phase() ==# 'ready' && s:browser.pdf ==# a:pdf && s:browser.main ==# a:main
+    call s:SetBuild(s:browser, l:options)
     for l:key in ['diff', 'forward']
       if has_key(l:options, l:key)
-        if has_key(s:browser, 'url')
-          call ch_sendraw(job_getchannel(s:browser.job),
-                \ json_encode(l:options[l:key])."\n")
-        else
-          let s:browser[l:key] = l:options[l:key]
-        endif
+        let s:browser[l:key] = l:options[l:key]
       endif
     endfor
-    if get(l:options, 'show', 1) && has_key(s:browser, 'url')
+    call s:Flush()
+    if get(l:options, 'show', 1)
       if get(l:options, 'reuse', 0)
-        call ch_sendraw(job_getchannel(s:browser.job), json_encode({'event': 'open'})."\n")
+        call s:Send({'event': 'open'})
       else
-        call s:ShowBrowser(s:browser)
-        call webpreview#show(s:browser.url)
+        call webpreview#present(s:browser.url, 'PDF')
       endif
     endif
     return 1
@@ -128,7 +148,7 @@ function! webpreview#tex#open(pdf, main, ...) abort
     call webpreview#notify('PDF NOT BUILT YET', ['Build the paper first: '.a:pdf], 1)
     return 0
   endif
-  if l:running
+  if s:Phase() !=# ''
     let s:browser.next = {'pdf': a:pdf, 'main': a:main, 'options': l:options}
     call job_stop(s:browser.job)
     return 1
@@ -139,6 +159,7 @@ function! webpreview#tex#open(pdf, main, ...) abort
     return 0
   endif
   let s:browser = {'pdf': a:pdf, 'main': a:main}
+  call s:SetBuild(s:browser, l:options)
   for l:key in ['diff', 'forward']
     if has_key(l:options, l:key)
       let s:browser[l:key] = l:options[l:key]
@@ -159,13 +180,10 @@ endfunction
 
 " Following never starts or retargets a reader: it moves the one already open for this PDF.
 function! webpreview#tex#follow(pdf, main, position) abort
-  if !has_key(s:browser, 'job') || job_status(s:browser.job) !=# 'run'
-        \ || has_key(s:browser, 'next') || !has_key(s:browser, 'url')
-        \ || s:browser.pdf !=# a:pdf || s:browser.main !=# a:main
+  if s:Phase() !=# 'ready' || s:browser.pdf !=# a:pdf || s:browser.main !=# a:main
     return 0
   endif
-  call ch_sendraw(job_getchannel(s:browser.job),
-        \ json_encode(extend(copy(a:position), {'follow': v:true}))."\n")
+  call s:Send(extend(copy(a:position), {'follow': v:true}))
   return 1
 endfunction
 
@@ -175,15 +193,7 @@ function! webpreview#tex#stop() abort
   if has_key(l:reader, 'job') | call job_stop(l:reader.job) | endif
 endfunction
 
-function! s:ResumeSource() abort
-  if mode(1) !~# '^n' || !has_key(s:browser, 'pending_source') | return | endif
-  call webpreview#locate(remove(s:browser, 'pending_source'))
-  call timer_start(0, {-> execute('redrawstatus')})
-endfunction
-
-
 augroup webpreview_tex
   autocmd!
-  autocmd SafeState * call <SID>ResumeSource()
   autocmd VimLeavePre * call webpreview#tex#stop()
 augroup END

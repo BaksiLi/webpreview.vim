@@ -65,7 +65,11 @@ nnoremap <leader>p <Cmd>WebPreview<CR>
   `paper.base.tex` beside `paper.tex`. See [baseline conventions](doc/changes.md).
 - **Locate in source** takes you to a passage. **Select in source** enters
   Vim Visual mode when the selected text matches a unique source fragment.
-  Jumps wait while you're editing in Insert or Visual mode.
+  In the PDF, Cmd-click or Ctrl-click locates directly. Jumps wait while you're
+  editing in Insert or Visual mode.
+  The toolbar names the document and reports whether the build on display is
+  current. When a newer build is waiting, the status reads **New PDF** and
+  loads it on click.
 
 Inline Annotation ships with Markdown. Write
 `[可達關係]^^(Accessibility)` to place the gloss above the phrase.
@@ -77,8 +81,14 @@ Mermaid fences render locally with Pele. **Locate in source** on a diagram
 returns to its fence.
 
 Choose System, Light or Dark in **More options**. PDF pages keep their printed
-colours. Your Vim setup owns saving and builds. Cogitatum uses its own host
-plugin for semantic preview. For the full command reference, see `:help webpreview`.
+colours. Markdown's **Print or save PDF…** prints the rendered page without
+the toolbar. TeX downloads the built PDF. `<!-- TODO: ... -->` in Markdown and
+`% TODO: ...` in saved TeX sources appear under a **Review** button instead of
+the body; choosing one returns its source comment to Vim. When the editor
+offers a live build, the PDF options gain **Build on save**, which reflects and
+switches that watcher; it never saves for you. Your Vim setup owns saving and
+builds. Cogitatum uses its own host plugin for semantic preview. For the full
+command reference, see `:help webpreview`.
 
 ## Configure
 
@@ -110,8 +120,10 @@ The Python CLI is also available: `python3 bin/webpreview --pdf /path/paper.pdf`
 
 The default Markdown engine is remark/MDAST; markdown-it is an optional build
 profile. Extensions use each engine's native API. Inline Annotation and Pele
-are bundled examples. Build tools are needed only when changing bundled
-libraries or adding extensions.
+are bundled examples. Both engines follow CommonMark paragraphs, except that a
+source line break between two CJK characters joins without a space, so
+one-sentence-per-line Chinese reads as continuous prose. Build tools are
+needed only when changing bundled libraries or adding extensions.
 
 - [Engine profiles and extensions](doc/extensions.md)
 - [Product boundaries and code layout](doc/architecture.md)

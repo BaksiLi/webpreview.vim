@@ -14,6 +14,7 @@ source attributes, resource policy or packaged browser code.
 | Complete PDF publication, revision comparison, SyncTeX, private transport and shutdown | `tests/test_reader.py` |
 | Unsaved drafts, media, linked notes and deferred source jumps | `tests/test_markdown.py` |
 | Standalone Vim commands and selection | `tests/vim.vim` |
+| TeX host bridge: queued options, build control and reuse | `tests/tex.vim` |
 | Save/build/conflict policy | The editor host's integration suite, outside this package |
 
 Run from the package directory:

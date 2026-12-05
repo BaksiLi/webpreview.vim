@@ -38,6 +38,18 @@ function! webpreview#show(url) abort
   return call(get(g:, 'webpreview_browserfunc', 'webpreview#browser'), [webpreview#url(a:url)])
 endfunction
 
+" Opening the browser is its own feedback. Only a link the user has to carry
+" to another device, or a browser that failed to open, needs a notification.
+function! webpreview#present(url, kind) abort
+  if webpreview#show(a:url)
+    echomsg a:kind.' preview: '.webpreview#url(a:url)
+    return 1
+  endif
+  call webpreview#notify('PREVIEW LINK', [webpreview#url(a:url),
+        \ a:kind.' preview · open this link; quitting Vim ends the session.'], 0)
+  return 0
+endfunction
+
 function! webpreview#notify(title, lines, error) abort
   if has_key(g:, 'webpreview_notify')
     return call(g:webpreview_notify, [a:title, a:lines, a:error])
@@ -106,28 +118,14 @@ function! webpreview#locate(position) abort
     execute 'hide edit '.fnameescape(l:file)
   endif
   normal! m'
-  call cursor(a:position.line, a:position.column)
+  call cursor(a:position.line, get(a:position, 'column', 1))
   normal! zvzz
+  " The cursor move is the feedback; only an inexact landing deserves a word.
   if get(a:position, 'approximate', 0)
-    call webpreview#notify('NEARBY SOURCE', [
-          \ 'This comparison passage was removed or has no exact source match.',
-          \ 'Located the nearest surviving manuscript line.'], 0)
-    return 1
-  endif
-  if has_key(a:position, 'text')
-    if webpreview#select(a:position.text, a:position.line,
-          \ get(a:position, 'end_line', a:position.line))
-      return 1
-    endif
-    call webpreview#notify('SOURCE LOCATED', [
-          \ 'Selected preview text has no unique literal match in this source paragraph.',
-          \ 'Located the built passage; TeX markup or draft edits may differ.'], 0)
-    return 1
-  endif
-  if &l:modified
-    call webpreview#notify('LOCATED IN DRAFT', [
-          \ 'Unsaved edits are preserved. Positions refer to the previewed revision.',
-          \ ], 0)
+    echomsg 'WebPreview: removed passage; located the nearest surviving line.'
+  elseif has_key(a:position, 'text') && !webpreview#select(a:position.text,
+        \ a:position.line, get(a:position, 'end_line', a:position.line))
+    echomsg 'WebPreview: no unique literal match; located the passage instead.'
   endif
   return 1
 endfunction
@@ -145,7 +143,10 @@ function! webpreview#select(text, line, ...) abort
   endwhile
   let l:words = split(a:text)
   if empty(l:words) | return 0 | endif
-  let l:pattern = '\C\V'.join(map(l:words, 'escape(v:val, "\\")'), '\_s\+')
+  " A rendered word may span a source line break: CJK prose has no spaces to
+  " mark it, so a break may sit between any two characters of a word.
+  let l:pattern = '\C\V'.join(map(l:words,
+        \ 'join(map(split(v:val, ''\zs''), ''escape(v:val, "\\")''), ''\%(\n\s\*\)\='')'), '\_s\+')
   let l:source = join(getline(l:first, l:last), "\n")
   let l:match = matchstrpos(l:source, l:pattern)
   if l:match[1] < 0 || match(l:source, l:pattern, l:match[1] + 1) >= 0
@@ -169,3 +170,27 @@ function! s:TextPosition(text, offset, first) abort
   let l:before = strpart(a:text, 0, a:offset)
   return [a:first + count(l:before, "\n"), a:offset - strridx(l:before, "\n")]
 endfunction
+
+" Inverse navigation waits for Normal mode, so a jump from the preview never
+" interrupts Insert or Visual editing. One pending position: the latest wins.
+let s:pending = []
+
+function! webpreview#defer(position, ...) abort
+  let s:pending = [a:position, get(a:000, 0, '')]
+  call webpreview#resume()
+endfunction
+
+function! webpreview#resume() abort
+  if empty(s:pending) || mode(1) !~# '^n' | return | endif
+  let [l:position, l:after] = s:pending
+  let s:pending = []
+  let l:located = webpreview#locate(l:position)
+  " Redraw after leaving the channel or SafeState callback's editor context.
+  call timer_start(0, {-> execute('redrawstatus')})
+  if l:located && !empty(l:after) | call call(l:after, []) | endif
+endfunction
+
+augroup webpreview_navigation
+  autocmd!
+  autocmd SafeState * call webpreview#resume()
+augroup END

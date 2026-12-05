@@ -2,14 +2,6 @@
 let s:preview = get(s:, 'preview', {})
 let s:command = ['python3', fnamemodify(resolve(expand('<sfile>:p')), ':h:h:h').'/bin/webpreview']
 
-function! s:Show(url) abort
-  let l:url = webpreview#url(a:url)
-  call webpreview#notify('MARKDOWN PREVIEW', [l:url,
-        \ 'Live draft, including unsaved edits. Save separately.',
-        \ 'The preview belongs to this Vim session.'], 0)
-  call webpreview#show(l:url)
-endfunction
-
 function! s:Send(message) abort
   call ch_sendraw(job_getchannel(s:preview.job), json_encode(a:message)."\n")
 endfunction
@@ -26,18 +18,7 @@ endfunction
 
 function! s:Schedule() abort
   call timer_stop(get(s:preview, 'timer', -1))
-  let s:preview.timer = timer_start(120, function('s:Source'))
-endfunction
-
-function! s:Resume() abort
-  if mode(1) !~# '^n' || !has_key(s:preview, 'pending') | return | endif
-  let l:position = remove(s:preview, 'pending')
-  let l:located = webpreview#locate(l:position)
-  " Redraw after leaving the channel or SafeState callback's editor context.
-  call timer_start(0, {-> execute('redrawstatus')})
-  if l:located && get(l:position, 'event', '') ==# 'file'
-    call webpreview#open()
-  endif
+  let s:preview.timer = timer_start(30, function('s:Source'))
 endfunction
 
 function! s:Output(preview, channel, line) abort
@@ -47,12 +28,12 @@ function! s:Output(preview, channel, line) abort
     let s:preview.url = l:event.url
     call s:Source()
     call s:Cursor()
-    call s:Show(s:preview.url)
+    call webpreview#present(s:preview.url, 'Markdown')
   elseif l:event.event ==# 'open'
-    call s:Show(s:preview.url)
+    call webpreview#present(s:preview.url, 'Markdown')
   elseif index(['source', 'file'], l:event.event) >= 0
-    let s:preview.pending = extend(l:event, {'line': get(l:event, 'line', 1), 'column': 1})
-    call s:Resume()
+    call webpreview#defer(extend(l:event, {'line': get(l:event, 'line', 1), 'column': 1}),
+          \ l:event.event ==# 'file' ? 'webpreview#open' : '')
   elseif l:event.event ==# 'error'
     call webpreview#notify('MARKDOWN PREVIEW', [l:event.message], 1)
   endif
@@ -124,6 +105,5 @@ endfunction
 
 augroup webpreview_markdown
   autocmd!
-  autocmd SafeState * call <SID>Resume()
   autocmd VimLeavePre * call webpreview#markdown#stop()
 augroup END

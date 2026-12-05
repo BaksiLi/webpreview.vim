@@ -25,6 +25,7 @@ for (const [name, engine] of Object.entries({ chromium, webkit })) {
     + '[Heading](#a-scientific-draft) · [Child](child.md) · [External](https://example.com)\n\n'
     + '![Diagram](diagram.png)\n\n```tex\n$x^2$ <script>window.bad=1</script>\n```\n\n'
     + '<script>window.bad=2</script>\n\n[Unsafe](javascript:alert(1))\n\n'
+    + 'A cited claim. <!-- TODO(agent): verify the citation -->\n\n<!-- FIXME: redraw this figure -->\n\n'
     + '😀 前文 [漢字]^^(かんじ) 後文。\n\n[（半）形式的產物]^^((semi-)formal artefact)\n\n'
     + '[雙槽]^^(over)^_(under)\n\n'
     + Array.from({ length: 35 }, (_, i) => `## Passage ${i}\n\nReading paragraph ${i} with a stable source anchor.\n\n`).join('');
@@ -95,6 +96,28 @@ for (const [name, engine] of Object.entries({ chromium, webkit })) {
     assert.deepEqual(unexpected, [], 'all renderer resources are local');
     assert.equal(await page.locator('a:has-text("External")').getAttribute('rel'), 'noopener noreferrer');
     assert.equal(await page.locator('a:has-text("Heading")').getAttribute('href'), '#a-scientific-draft');
+    assert.equal(await page.locator('#review-count').textContent(), '2');
+    assert.ok(await page.locator('.review-comment').first().isHidden(), 'review comments stay out of ordinary reading');
+    await page.locator('#review').click();
+    assert.ok(await page.locator('.review-comment').first().isVisible());
+    await page.locator('.review-comment').first().click();
+    await until(() => events.some(e => e.event === 'source'), 'review comment returns to Vim');
+    assert.match(events.find(e => e.event === 'source').text, /verify the citation/);
+    await page.locator('#review').click();
+    assert.ok(await page.locator('.review-comment').first().isHidden());
+
+    await page.locator('#export > summary').click();
+    const downloaded = page.waitForEvent('download');
+    await page.locator('#export-source').click();
+    const sourceDownload = await downloaded;
+    assert.equal(sourceDownload.suggestedFilename(), 'draft.md');
+    assert.equal(readFileSync(await sourceDownload.path(), 'utf8'), text, 'export contains the exact unsaved previewed source');
+    assert.equal(await page.locator('#export').getAttribute('open'), null);
+    await page.locator('#export > summary').focus();
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Escape');
+    assert.ok(await page.locator('#export > summary').evaluate(node => node === document.activeElement), 'export returns focus');
+    events.splice(0, events.length, ...events.filter(e => e.event !== 'source'));
 
     const annotation = page.locator('p').filter({ hasText: '😀 前文' });
     assert.equal(await annotation.locator('rt').textContent(), 'かんじ');
@@ -177,6 +200,12 @@ for (const [name, engine] of Object.entries({ chromium, webkit })) {
     assert.ok(await page.locator('h1').isVisible(), 'offline draft stays readable');
     await page.unroute('**/state?*');
     await page.locator('#state').filter({ hasText: 'Live draft' }).waitFor();
+    await page.route('**/state?*', route => route.fulfill({ status: 404 }));
+    await page.locator('#state').filter({ hasText: 'Session ended' }).waitFor();
+    assert.equal(await page.locator('#session').getAttribute('data-state'), 'ended');
+    await page.unroute('**/state?*');
+    await page.reload();
+    await page.locator('#state').filter({ hasText: 'Live draft' }).waitFor();
     for (const width of [320, 390, 768]) {
       await page.setViewportSize({ width, height: 844 });
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
@@ -209,7 +238,7 @@ for (const [name, engine] of Object.entries({ chromium, webkit })) {
     send({ event: 'source', file, text });
     await touch.locator('h1').filter({ hasText: 'A scientific draft' }).waitFor();
     assert.ok(await touch.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    for (const selector of ['#session', '#source', '#options > summary']) {
+    for (const selector of ['#session', '#source', '#review', '#export > summary', '#options > summary']) {
       const bounds = await touch.locator(selector).boundingBox();
       assert.ok(bounds.height >= 44 && bounds.width >= 44, selector + ' has a touch target');
     }

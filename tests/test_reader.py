@@ -62,12 +62,128 @@ class ReaderTests(unittest.TestCase):
         self.document.fail('connection lost')
         self.assertEqual(self.document.data, sample(b'two'))
 
+    def test_tex_review_comments_keep_source_coordinates_but_not_paths_in_state(self):
+        source = self.root / 'paper.tex'
+        source.write_text('A result. % TODO(agent): verify the bound\n'
+            'An escaped \\% TODO: is prose.\n'
+            '%FIXME: check this figure\n', encoding='utf-8')
+        stamp = source.stat()
+        stamps = ((str(source), stamp.st_mtime_ns, stamp.st_size),)
+        self.document.update_review([source], stamps)
+        state = self.document.state()
+        self.assertEqual([(item['kind'], item['line'], item['owner']) for item in state['review']],
+            [('TODO', 1, 'agent'), ('FIXME', 3, '')])
+        self.assertNotIn(str(self.root), json.dumps(state))
+        with patch.object(pdf, 'emit') as emit:
+            self.document.inverse({'review': 0})
+            self.assertEqual(emit.call_args.args[0], {'event': 'source', 'file': str(source),
+                'line': 1, 'column': 11, 'kind': 'TODO', 'owner': 'agent', 'text': 'verify the bound'})
+            with self.assertRaises(ValueError):
+                self.document.inverse({'review': 9})
+        self.document.update_review([source], stamps)
+        self.assertEqual(len(self.document.review), 2)
+
     def test_loopback_startup_does_not_require_reverse_dns(self):
         with patch.object(socket, 'getfqdn', side_effect=AssertionError('Reverse DNS is unavailable')):
             server = session.PreviewServer(('127.0.0.1', 0), session.handler_for(self.document, 'secret'))
         self.addCleanup(server.server_close)
         self.assertEqual(server.server_name, '127.0.0.1')
         self.assertGreater(server.server_port, 0)
+
+    def test_host_build_option_round_trips_the_actual_state(self):
+        self.assertIsNone(self.document.state()['build'])
+        self.document.set_build({'continuous': False})
+        self.assertEqual(self.document.state()['build'], {'continuous': False})
+        for bad in [{'continuous': 'on'}, {'enabled': True}]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.document.control(bad)
+        with patch.object(pdf, 'emit') as emit:
+            # The editor answers in its channel callback; the reply releases the request.
+            def host():
+                while not emit.called:
+                    time.sleep(0.01)
+                self.document.set_build({'continuous': True})
+            threading.Thread(target=host, daemon=True).start()
+            self.assertEqual(self.document.control({'continuous': True}), {'continuous': True},
+                             'the response is the state the host applied')
+            self.assertEqual(emit.call_args.args[0], {'event': 'build', 'continuous': True})
+            self.document.set_build({})
+            with self.assertRaises(ValueError):
+                self.document.control({'continuous': True})
+        emit.assert_called_once()
+        self.document.set_build({'continuous': False})
+        with patch.object(pdf, 'HOST_REPLY', 0.05), patch.object(pdf, 'emit'):
+            self.assertEqual(self.document.control({'continuous': True}), {'continuous': False},
+                             'a silent host leaves the checkbox on the last known state')
+
+    def test_http_build_route_reports_host_availability(self):
+        server = session.PreviewServer(('127.0.0.1', 0), session.handler_for(self.document, 'secret'))
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        connection = http.client.HTTPConnection(*server.server_address, timeout=5)
+        try:
+            connection.request('POST', '/secret/build', json.dumps({'continuous': True}),
+                {'Content-Type': 'application/json'})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 409)
+            self.assertIn(b'not available', response.read())
+            self.document.set_build({'continuous': False})
+            with patch.object(pdf, 'emit') as emit:
+                def host():
+                    while not emit.called:
+                        time.sleep(0.01)
+                    self.document.set_build({'continuous': True})
+                threading.Thread(target=host, daemon=True).start()
+                connection.request('POST', '/secret/build', json.dumps({'continuous': True}),
+                    {'Content-Type': 'application/json'})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader('Content-Type'), 'application/json')
+                self.assertEqual(json.loads(response.read()), {'continuous': True})
+            self.assertEqual(emit.call_args.args[0]['continuous'], True)
+        finally:
+            connection.close()
+            server.shutdown()
+            server.server_close()
+            worker.join()
+
+    def test_state_wait_returns_when_any_document_state_changes(self):
+        self.document.update(sample(), digest(sample()))
+        server = session.PreviewServer(('127.0.0.1', 0), session.handler_for(self.document, 'secret'))
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        connection = http.client.HTTPConnection(*server.server_address, timeout=10)
+        try:
+            connection.request('GET', '/secret/state?client=t')
+            response = connection.getresponse()
+            tag = response.getheader('X-State')
+            self.assertEqual(json.loads(response.read())['name'], '')
+            self.assertIn('t', self.document.clients, 'a page registers its presence')
+            connection.close()
+            connection = http.client.HTTPConnection(*server.server_address, timeout=10)
+            started = time.monotonic()
+            connection.request('GET', f'/secret/state?client=t&wait={tag}')
+            time.sleep(0.15)
+            self.document.set_build({'continuous': True})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertLess(time.monotonic() - started, 5, 'a state change wakes a waiting page')
+            self.assertEqual(json.loads(response.read())['build'], {'continuous': True})
+            self.assertNotEqual(response.getheader('X-State'), tag)
+            tag = response.getheader('X-State')
+            connection.close()
+            connection = http.client.HTTPConnection(*server.server_address, timeout=10)
+            connection.request('GET', f'/secret/state?client=t&wait={tag}')
+            time.sleep(0.15)
+            with self.document.lock:
+                self.document.ended = True
+            self.assertTrue(json.loads(connection.getresponse().read())['ended'],
+                            'a closing session tells waiting pages it has ended')
+        finally:
+            connection.close()
+            server.shutdown()
+            server.server_close()
+            worker.join()
 
     def test_ssh_command_preserves_paths_without_shell_interpolation(self):
         path = "/paper name/$(touch nope); quote' main.pdf"

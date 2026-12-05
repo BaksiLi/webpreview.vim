@@ -16,6 +16,7 @@ import zipfile
 
 ASSETS = Path(__file__).resolve().parent / 'assets'
 CLIENT_TTL = 90
+WAIT = 20
 
 
 class PreviewServer(ThreadingHTTPServer):
@@ -29,10 +30,27 @@ def emit(event):
     print(json.dumps(event), flush=True)
 
 
+class StateLock:
+    """Readers mutate state only under this lock; releasing it wakes waiting pages."""
+    def __init__(self):
+        self.condition = threading.Condition(threading.Lock())
+
+    def __enter__(self):
+        self.condition.acquire()
+
+    def __exit__(self, *_):
+        self.condition.notify_all()
+        self.condition.release()
+
+    def wait(self, timeout):
+        self.condition.wait(timeout)
+
+
 class Session:
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = StateLock()
         self.clients = {}
+        self.ended = False
 
     def open_if_unused(self):
         with self.lock:
@@ -42,6 +60,14 @@ class Session:
             present = bool(self.clients)
         if not present:
             emit({'event': 'open'})
+
+    def touch(self, client):
+        # Presence is not document state: registering a page must not wake waiters.
+        with self.lock.condition:
+            self.clients[client] = time.monotonic()
+
+    def control(self, request):
+        raise ValueError('This preview has no host-controlled build.')
 
 
 def handler_for(document, token, url_host='127.0.0.1', markdown_assets=None):
@@ -72,6 +98,10 @@ def handler_for(document, token, url_host='127.0.0.1', markdown_assets=None):
             route = self.route()
             if route is None:
                 return
+            if route == 'state':
+                client = parse_qs(urlsplit(self.path).query).get('client', [''])[0]
+                if client:
+                    document.touch(client)
             with document.lock:
                 if route == '':
                     data = (ASSETS / (document.page + '.html')).read_bytes()
@@ -92,10 +122,19 @@ def handler_for(document, token, url_host='127.0.0.1', markdown_assets=None):
                     content_type = 'text/javascript' if route.endswith('.mjs') else mimetypes.guess_type(route)[0] or 'application/octet-stream'
                 elif route == 'state':
                     query = parse_qs(urlsplit(self.path).query)
-                    client = query.get('client', [''])[0]
-                    if client:
-                        document.clients[client] = time.monotonic()
-                    data = json.dumps(document.state(query.get('revision', [''])[0])).encode()
+                    # A page names the state it already shows; answer when that changes.
+                    known, deadline = query.get('wait', [''])[0], time.monotonic() + WAIT
+                    # do_GET already holds the document lock; wait releases it.
+                    while True:
+                        state = document.state(query.get('revision', [''])[0])
+                        if document.ended:
+                            state['ended'] = True
+                        data = json.dumps(state).encode()
+                        tag = hashlib.blake2s(data, digest_size=8).hexdigest()
+                        remaining = deadline - time.monotonic()
+                        if tag != known or remaining <= 0:
+                            break
+                        document.lock.wait(remaining)
                     content_type = 'application/json'
                 else:
                     try:
@@ -116,6 +155,8 @@ def handler_for(document, token, url_host='127.0.0.1', markdown_assets=None):
             if route in ('download', 'diff-download'):
                 filename = 'paper-changes.pdf' if route == 'diff-download' else 'paper.pdf'
                 self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
+            if route == 'state':
+                self.send_header('X-State', tag)
             if route in ('pdf', 'download', 'diff', 'diff-download'):
                 self.send_header('X-PDF-Revision', hashlib.sha256(data).hexdigest())
             self.end_headers()
@@ -125,7 +166,7 @@ def handler_for(document, token, url_host='127.0.0.1', markdown_assets=None):
             route = self.route()
             if route is None:
                 return
-            if route not in ('inverse', 'leave'):
+            if route not in ('inverse', 'leave', 'build'):
                 self.send_error(404)
                 return
             try:
@@ -136,15 +177,17 @@ def handler_for(document, token, url_host='127.0.0.1', markdown_assets=None):
                 if route == 'leave':
                     with document.lock:
                         document.clients.pop(request['client'], None)
+                elif route == 'build':
+                    answer = json.dumps(document.control(request)).encode()
                 else:
                     document.inverse(request)
             except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
-                data = str(error).encode()
-                self.send_response(409)
+                data, status, kind = str(error).encode(), 409, 'text/plain; charset=utf-8'
             else:
-                data = b'Sent to source editor' if route == 'inverse' else b''
-                self.send_response(200)
-            self.send_header('Content-Type', 'text/plain; charset=utf-8')
+                data, status, kind = (answer if route == 'build' else b'Sent to source editor' if route == 'inverse' else b''), 200, \
+                    'application/json' if route == 'build' else 'text/plain; charset=utf-8'
+            self.send_response(status)
+            self.send_header('Content-Type', kind)
             self.send_header('Content-Length', str(len(data)))
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
@@ -182,6 +225,10 @@ def serve_session(document, args, stopped, channel):
             document.tick()
     finally:
         stopped.set()
+        # Waiting pages learn the session has ended instead of retrying a dead port.
+        with document.lock:
+            document.ended = True
+        time.sleep(0.2)
         document.close()
         server.shutdown()
         server.server_close()
