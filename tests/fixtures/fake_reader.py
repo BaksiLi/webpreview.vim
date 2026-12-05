@@ -14,7 +14,8 @@ for line in sys.stdin:
         event = json.loads(line)
     except ValueError:
         continue
-    if event.get('event') == 'build' and not answered:
+    # Only a published control can be toggled; a bare build event withdraws it.
+    if event.get('event') == 'build' and 'continuous' in event and not answered:
         answered = True
         # Pretend a user toggled the checkbox the other way.
         print(json.dumps({'event': 'build', 'continuous': not event['continuous']}), flush=True)

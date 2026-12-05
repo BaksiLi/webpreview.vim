@@ -67,7 +67,8 @@ function! s:SetBuild(reader, options) abort
   if type(l:build) is v:t_dict && has_key(l:build, 'control')
     let a:reader.build_control = l:build.control
   else
-    unlet! a:reader.build_control
+    " Older Vim reports E716 from unlet! when a Dictionary key is absent.
+    if has_key(a:reader, 'build_control') | call remove(a:reader, 'build_control') | endif
   endif
   " A bare event withdraws the control entirely; the reader hides the option.
   let a:reader.build = type(l:build) is v:t_dict

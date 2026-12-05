@@ -45,6 +45,10 @@ call assert_match('"continuous":true', s:sent[0],
 
 " The reader answered our state with a checkbox request; the host control's
 " actual state goes back on the same pipe.
+for s:i in range(150)
+  if s:controlled >= 0 | break | endif
+  sleep 20m
+endfor
 call assert_equal(0, s:controlled, 'reader build requests reach the host control')
 call assert_equal(2, len(s:Sent(2)),
       \ 'the actual host state answers the request')
